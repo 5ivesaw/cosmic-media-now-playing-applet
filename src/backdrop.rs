@@ -10,7 +10,7 @@
 
 use crate::constants::{
     ART_CARD_PIXELS, BACKDROP_BLUR_SIGMA, BACKDROP_HEIGHT, BACKDROP_WIDTH, MAX_ART_DIMENSION,
-    POPUP_ART_SIZE, POPUP_WIDTH,
+    PANEL_ART_RENDER_H, PANEL_ART_RENDER_W, POPUP_ART_SIZE, POPUP_WIDTH,
 };
 use image::imageops::FilterType;
 use std::io::Cursor;
@@ -28,14 +28,16 @@ impl From<image::RgbaImage> for Pixels {
     }
 }
 
-/// Both images the popup needs from one cover.
+/// Rendered art assets derived from one cover image.
 pub struct RenderedArt {
-    /// Centered square crop for the art card, with transparent rounded corners.
+    /// Centered square crop for the popup's art card, with transparent rounded corners.
     pub card: Pixels,
     /// Small, blurred, popup-shaped backdrop with transparent rounded corners.
     pub backdrop: Pixels,
-    /// Average color of the backdrop, as RGB. Drawn under it to fill the
-    /// slivers its rounded corners leave.
+    /// Full-height panel thumbnail with pill-rounded left corners and a smooth
+    /// cosine-feathered right edge so it melts seamlessly into the pill gradient.
+    pub panel_art: Pixels,
+    /// Dominant accent color of the cover, as RGB.
     pub average: [u8; 3],
 }
 
@@ -83,12 +85,19 @@ pub fn render(bytes: &[u8], card_radius: f32, backdrop_radius: f32) -> Option<Re
 
     // Built from the card, which is already square and small, so the backdrop
     // costs almost nothing extra.
+    let sample = card.resize_exact(32, 32, FilterType::Triangle).into_rgba8();
+    let average = dominant_rgb(&sample);
     let mut backdrop = card
         .resize_to_fill(BACKDROP_WIDTH, BACKDROP_HEIGHT, FilterType::Triangle)
         .fast_blur(BACKDROP_BLUR_SIGMA)
         .into_rgba8();
-    let average = average_rgb(&backdrop);
     round_corners(&mut backdrop, backdrop_radius * BACKDROP_WIDTH as f32 / POPUP_WIDTH);
+
+    // Seamless pill thumbnail: full-height left cap with feathered right fade.
+    let mut panel_art = card
+        .resize_to_fill(PANEL_ART_RENDER_W, PANEL_ART_RENDER_H, FilterType::CatmullRom)
+        .into_rgba8();
+    feather_panel_art(&mut panel_art);
 
     let mut card = card.into_rgba8();
     round_corners(&mut card, card_radius * ART_CARD_PIXELS as f32 / POPUP_ART_SIZE);
@@ -96,8 +105,123 @@ pub fn render(bytes: &[u8], card_radius: f32, backdrop_radius: f32) -> Option<Re
     Some(RenderedArt {
         card: card.into(),
         backdrop: backdrop.into(),
+        panel_art: panel_art.into(),
         average,
     })
+}
+
+/// Round the left corners to match the pill cap and dissolve the right half
+/// smoothly to transparent so the thumbnail blends into the pill gradient
+/// instead of looking like a separate pasted square.
+fn feather_panel_art(img: &mut image::RgbaImage) {
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let radius = (h * 0.5).max(1.0);
+    let fade_start = w * 0.44;
+    let fade_span = (w - fade_start).max(1.0);
+
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        let px = x as f32 + 0.5;
+        let py = y as f32 + 0.5;
+        let mut alpha = 1.0f32;
+
+        // Left pill cap rounding (top-left and bottom-left corners).
+        if px < radius {
+            let dy = if py < radius {
+                radius - py
+            } else if py > h - radius {
+                py - (h - radius)
+            } else {
+                0.0
+            };
+            if dy > 0.0 {
+                let dx = radius - px;
+                let dist = dx.hypot(dy);
+                let edge = (radius - dist).clamp(0.0, 1.0);
+                alpha *= edge;
+            }
+        }
+
+        // Smooth cosine dissolve across the right side into the pill's tinted gradient.
+        if px > fade_start {
+            let t = ((px - fade_start) / fade_span).clamp(0.0, 1.0);
+            let dissolve = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+            alpha *= dissolve * dissolve.sqrt();
+        }
+
+        // Keep top/bottom 1px inset ultra-clean inside the pill border.
+        if py < 1.0 {
+            alpha *= py;
+        } else if py > h - 1.0 {
+            alpha *= (h - py).max(0.0);
+        }
+
+        pixel.0[3] = (f32::from(pixel.0[3]) * alpha.clamp(0.0, 1.0)).round() as u8;
+    }
+}
+
+/// Extract a faithful, saturation-weighted dominant color using 12 hue buckets
+/// so opposite colors on a cover don't average out into muddy grey.
+fn dominant_rgb(img: &image::RgbaImage) -> [u8; 3] {
+    let mut buckets = [[0.0f64; 4]; 12]; // [r_sum, g_sum, b_sum, weight_sum]
+    for p in img.pixels() {
+        let r = f64::from(p.0[0]) / 255.0;
+        let g = f64::from(p.0[1]) / 255.0;
+        let b = f64::from(p.0[2]) / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+        if max < 0.14 || delta < 0.06 {
+            continue;
+        }
+        let sat = delta / max;
+        if sat < 0.16 {
+            continue;
+        }
+        let mut hue = if (max - r).abs() < f64::EPSILON {
+            60.0 * (((g - b) / delta) % 6.0)
+        } else if (max - g).abs() < f64::EPSILON {
+            60.0 * (((b - r) / delta) + 2.0)
+        } else {
+            60.0 * (((r - g) / delta) + 4.0)
+        };
+        if hue < 0.0 {
+            hue += 360.0;
+        }
+        let idx = ((hue / 30.0) as usize) % 12;
+        // Favor saturated, mid-to-bright hues without letting pure white dominate.
+        let luma_factor = 1.0 - (max - 0.62).abs().min(0.62);
+        let weight = sat * sat * (0.35 + 0.65 * luma_factor);
+        buckets[idx][0] += r * weight;
+        buckets[idx][1] += g * weight;
+        buckets[idx][2] += b * weight;
+        buckets[idx][3] += weight;
+    }
+
+    if let Some(best) = buckets
+        .iter()
+        .filter(|b| b[3] > 0.25)
+        .max_by(|a, b| a[3].total_cmp(&b[3]))
+    {
+        let w = best[3];
+        let mut r = best[0] / w;
+        let mut g = best[1] / w;
+        let mut b = best[2] / w;
+        // Keep brightness in a classy range so dark covers still show hue and
+        // very bright covers don't blow out the pill.
+        let peak = r.max(g).max(b).max(0.001);
+        let target_peak = peak.clamp(0.45, 0.85);
+        let scale = target_peak / peak;
+        r = (r * scale).clamp(0.0, 1.0);
+        g = (g * scale).clamp(0.0, 1.0);
+        b = (b * scale).clamp(0.0, 1.0);
+        return [
+            (r * 255.0).round() as u8,
+            (g * 255.0).round() as u8,
+            (b * 255.0).round() as u8,
+        ];
+    }
+
+    average_rgb(img)
 }
 
 fn average_rgb(img: &image::RgbaImage) -> [u8; 3] {

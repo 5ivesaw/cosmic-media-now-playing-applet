@@ -189,6 +189,21 @@ pub const MPRIS_SIGNAL_DEBOUNCE_MS: u64 = 40;
 /// (~10 fps). Only runs while the popup is open and a track is playing.
 pub const PROGRESS_TICK_MS: u64 = 100;
 
+/// How often to re-anchor MPRIS Position while synced lyrics are actively
+/// playing on the panel with the popup closed, keeping drift under ~2ms.
+pub const MPRIS_LYRICS_POLL_INTERVAL_MS: u64 = 2_000;
+
+/// Maximum size of a local lyrics JSON file read from disk (2 MiB).
+pub const MAX_LYRICS_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Size of the compact album art card inside the redesigned media popup.
+pub const COMPACT_POPUP_ART_SIZE: f32 = 68.0;
+
+/// Width/height (in 2× pixels) of the pre-rendered seamless pill thumbnail
+/// with pill-rounded left corners and a cosine-feathered right dissolve.
+pub const PANEL_ART_RENDER_W: u32 = 68;
+pub const PANEL_ART_RENDER_H: u32 = 48;
+
 /// How long the width slider must be still before the change is committed and
 /// the panel is resized, so dragging doesn't spam resize requests.
 pub const WIDTH_SETTLE_MS: u64 = 1_500;
@@ -200,9 +215,6 @@ pub const WIDTH_SETTLE_MS: u64 = 1_500;
 pub const SCROLL_TICK_BASE_MS: u64 = 330;
 pub const SCROLL_TICK_STEP_MS: u64 = 30;
 pub const SCROLL_TICK_MIN_MS: u64 = 30;
-
-/// Sleep-timer lengths offered in the popup, in minutes.
-pub const SLEEP_TIMER_OPTIONS: [u32; 6] = [15, 30, 45, 60, 90, 120];
 
 /// How often a running sleep timer wakes the popup to update its countdown,
 /// in seconds. The countdown is shown in whole minutes.

@@ -39,11 +39,11 @@
     <keyword>applet</keyword>
   </keywords>
 
-  <url type="homepage">https://github.com/stldave314/cosmic-media-now-playing-applet</url>
-  <url type="bugtracker">https://github.com/stldave314/cosmic-media-now-playing-applet/issues</url>
+  <url type="homepage">https://github.com/5ivesaw/cosmic-media-now-playing-applet</url>
+  <url type="bugtracker">https://github.com/5ivesaw/cosmic-media-now-playing-applet/issues</url>
 
-  <developer id="io.github.stldave314">
-    <name>stldave314</name>
+  <developer id="io.github.5ivesaw">
+    <name>5ivesaw (fork of stldave314)</name>
   </developer>
 
   <content_rating type="oars-1.1"/>

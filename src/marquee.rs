@@ -38,6 +38,25 @@ pub fn marquee<'a, Message: 'a>(text: &str, gap: &str, offset: f32) -> Marquee<'
     Marquee { children: vec![piece(text), piece(gap), piece(text)], offset }
 }
 
+/// A marquee with custom font size and color (used for the compact track/artist
+/// tag inside the lyric pill so long titles scroll smoothly instead of vanishing).
+pub fn marquee_styled<'a, Message: 'a>(
+    text: &str,
+    gap: &str,
+    offset: f32,
+    size: f32,
+    color: cosmic::iced::Color,
+) -> Marquee<'a, Message> {
+    let piece = |s: &str| -> Element<'a, Message> {
+        cosmic::widget::text::caption(s.to_string())
+            .size(size)
+            .class(cosmic::theme::Text::Color(color))
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .into()
+    };
+    Marquee { children: vec![piece(text), piece(gap), piece(text)], offset }
+}
+
 /// Whether text `text_width` pixels wide needs to scroll in a strip
 /// `available` pixels wide. Half a pixel of slack absorbs rounding.
 pub fn overflows(text_width: f32, available: f32) -> bool {

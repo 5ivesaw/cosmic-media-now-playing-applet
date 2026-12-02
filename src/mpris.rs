@@ -194,6 +194,11 @@ pub struct TrackMetadata {
     pub track_id: String,
     /// The track's canonical URL (xesam:url) — used to open the track in a browser.
     pub track_url: Option<String>,
+    /// Local JSON path of synchronized lyrics published by SawStream (`sawstream:lyricsFile`).
+    pub lyrics_file: Option<String>,
+    /// Monotonic revision published by SawStream (`sawstream:lyricsRev`) so sync
+    /// updates and offset nudges reload immediately.
+    pub lyrics_rev: i64,
 }
 
 impl PartialEq for TrackMetadata {
@@ -204,6 +209,8 @@ impl PartialEq for TrackMetadata {
             && self.art_url == other.art_url
             && self.length_us == other.length_us
             && self.track_id == other.track_id
+            && self.lyrics_file == other.lyrics_file
+            && self.lyrics_rev == other.lyrics_rev
     }
 }
 impl Eq for TrackMetadata {}
@@ -272,6 +279,8 @@ pub enum MprisCommand {
     Seek(i64),
     /// Set the playback speed (1.0 is normal).
     SetRate(f64),
+    /// Nudge SawStream's per-track lyrics sync offset by `delta_ms` milliseconds.
+    AdjustLyricsOffset(i64),
 }
 
 /// The upcoming queued track, if the player implements the optional
@@ -290,6 +299,9 @@ pub struct PlayerInfo {
     pub playback_status: String,
     /// Current playback position in microseconds (0 if unknown).
     pub position_us: i64,
+    /// Exact wall-clock midpoint instant when `position_us` was read from D-Bus,
+    /// avoiding jitter from polling other players or async channel latency.
+    pub position_captured_at: std::time::Instant,
     /// Whether the player advertises support for skipping to the next track.
     pub can_go_next: bool,
     /// Whether the player advertises support for skipping to the previous track.
@@ -684,9 +696,11 @@ pub async fn get_all_players(art_cache: &mut HashMap<String, (String, Vec<u8>)>)
         // A player that can't answer GetAll on its player interface isn't one
         // we can show or control, so it's skipped. The root interface is only
         // for its name and capabilities, so a failure there just means defaults.
+        let t_get_all = std::time::Instant::now();
         let Some(props) = get_all(connection, &bus_name, PLAYER_INTERFACE).await else {
             continue;
         };
+        let mut position_captured_at = t_get_all + t_get_all.elapsed() / 2;
         let root = get_all(connection, &bus_name, ROOT_INTERFACE).await.unwrap_or_default();
 
         let identity = prop::<String>(&root, "Identity")
@@ -741,7 +755,21 @@ pub async fn get_all_players(art_cache: &mut HashMap<String, (String, Vec<u8>)>)
                 art_url
             };
 
-            TrackMetadata { title, artist, album, art_url, art_bytes, length_us, track_id, track_url }
+            let lyrics_file = prop::<String>(&metadata_map, "sawstream:lyricsFile");
+            let lyrics_rev = prop_i64(&metadata_map, "sawstream:lyricsRev").unwrap_or(0);
+
+            TrackMetadata {
+                title,
+                artist,
+                album,
+                art_url,
+                art_bytes,
+                length_us,
+                track_id,
+                track_url,
+                lyrics_file,
+                lyrics_rev,
+            }
         } else {
             TrackMetadata::default()
         };
@@ -754,10 +782,15 @@ pub async fn get_all_players(art_cache: &mut HashMap<String, (String, Vec<u8>)>)
         let position_us = match prop_i64(&props, "Position") {
             Some(position) => position,
             None => match interface_proxy(connection, &bus_name, PLAYER_INTERFACE).await {
-                Some(player) => player
-                    .get_property::<i64>("Position")
-                    .await
-                    .unwrap_or(0),
+                Some(player) => {
+                    let t_pos = std::time::Instant::now();
+                    let pos = player
+                        .get_property::<i64>("Position")
+                        .await
+                        .unwrap_or(0);
+                    position_captured_at = t_pos + t_pos.elapsed() / 2;
+                    pos
+                }
                 None => 0,
             },
         };
@@ -816,6 +849,7 @@ pub async fn get_all_players(art_cache: &mut HashMap<String, (String, Vec<u8>)>)
             metadata,
             playback_status,
             position_us,
+            position_captured_at,
             can_go_next,
             can_go_previous,
             next_track,
@@ -945,6 +979,9 @@ pub async fn send_command(bus_name: String, command: MprisCommand) {
         }
         MprisCommand::SetRate(rate) => {
             let _ = player_proxy.set_property("Rate", rate).await;
+        }
+        MprisCommand::AdjustLyricsOffset(delta_ms) => {
+            let _ = player_proxy.call_method("AdjustLyricsOffset", &(delta_ms,)).await;
         }
     }
 }

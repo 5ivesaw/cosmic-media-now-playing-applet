@@ -1,13 +1,9 @@
 name: Release
 
-# Cut a release by pushing a version tag, e.g.:
-#   git tag -a v0.5.0 -m "..." && git push origin v0.5.0
-#
-# Use an *annotated* tag: its message becomes the release body (the generated
-# commit list is appended below it). A lightweight tag still works, but leaves
-# the release with nothing but the auto-generated changelog.
 on:
   push:
+    branches:
+      - "main"
     tags:
       - "v*"
   workflow_dispatch:
@@ -16,17 +12,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Build each architecture natively and hand the packages to `publish` as
-  # artifacts. This job deliberately has NO write permission and does not touch
-  # the release: it runs once per architecture, so creating the release here
-  # would have both runners racing to create and re-generate the same release.
   build:
     permissions:
       contents: read
-    # Built natively on each architecture rather than cross-compiled: libcosmic
-    # needs a pile of system libraries (fontconfig, freetype, xkbcommon, gbm,
-    # seat, udev …), and sourcing ARM64 versions of those on an x86_64 host is
-    # far more fragile than just using an ARM64 runner. Free for public repos.
     strategy:
       fail-fast: false
       matrix:
@@ -38,8 +26,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     name: build (${{ matrix.arch }})
     steps:
-      # Third-party actions are pinned to commit SHAs so a moved tag can't
-      # silently change what runs with our token (supply-chain hardening).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install system dependencies
@@ -60,7 +46,6 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          # Separate caches per architecture; artifacts aren't interchangeable.
           key: ${{ matrix.arch }}
 
       - name: Install packaging tools
@@ -80,19 +65,13 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Publishes exactly once, after every architecture has built, so the release
-  # is created in a single place with the full set of artifacts attached.
   publish:
     needs: build
-    # Only a version tag produces a release. workflow_dispatch still runs the
-    # build jobs — useful as a smoke test — but must not publish, or it would
-    # create a release named after whatever branch it was dispatched from.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      # Full history so the annotated tag's message can be read below.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
@@ -104,19 +83,26 @@ jobs:
           merge-multiple: true
           path: dist
 
-      # The tag annotation is the human-written changelog and is what the
-      # release page should lead with. `git for-each-ref` prints only the
-      # message body, without the PGP signature a signed tag would carry.
-      - name: Build release notes from the tag message
+      - name: Build release notes
         run: |
-          git for-each-ref "refs/tags/${GITHUB_REF_NAME}" \
-            --format='%(contents:subject)%0a%0a%(contents:body)' > release-body.md
-          echo "--- release body ---"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            git for-each-ref "refs/tags/${GITHUB_REF_NAME}" \
+              --format='%(contents:subject)%0a%0a%(contents:body)' > release-body.md
+          else
+            {
+              echo "Latest automated multi-distro Linux build from \`main\` (\`${GITHUB_SHA::7}\`)."
+              echo ""
+              echo "Includes packages for **Debian/Ubuntu/Pop!_OS** (\`.deb\`), **Fedora/RHEL/openSUSE** (\`.rpm\`), and **Arch/universal Linux** (\`.tar.gz\`) on both \`x86_64\` and \`aarch64\`."
+            } > release-body.md
+          fi
           cat release-body.md
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d1fcb99157228 # v3
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'Latest Linux Build' }}
+          make_latest: true
           files: |
             dist/*.tar.gz
             dist/*.deb

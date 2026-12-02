@@ -138,6 +138,18 @@ pub enum ScrollAction {
     Nothing,
 }
 
+/// How synchronized lyrics are shown on the panel pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LyricsMode {
+    /// Short sentences / auto-chunked phrases with live word highlighting.
+    #[default]
+    Phrases,
+    /// Single-word beat-synced display.
+    Words,
+    /// Disabled: always show the track title across the full pill.
+    Off,
+}
+
 /// A player the user has hidden, remembered across sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HiddenPlayer {
@@ -198,6 +210,10 @@ pub struct NowPlayingConfig {
     pub custom_format: String,
     /// Draw a thin playback-progress line along the bottom of the panel strip.
     pub show_progress_line: bool,
+    /// How synchronized lyrics are rendered on the panel pill.
+    pub lyrics_mode: LyricsMode,
+    /// Global manual lyrics timing tweak in milliseconds (-3000..=3000).
+    pub lyrics_offset_ms: i32,
 }
 
 impl NowPlayingConfig {
@@ -213,7 +229,7 @@ impl NowPlayingConfig {
     /// any tool) can hand-edit — so the ranges are enforced at the boundary
     /// rather than trusted.
     pub fn clamped(mut self) -> Self {
-        self.widget_width = self.widget_width.clamp(100, 500);
+        self.widget_width = self.widget_width.clamp(100, 640);
         self.scroll_speed = self.scroll_speed.min(10);
         self.top_margin = self.top_margin.clamp(-10, 20);
         self.left_margin = self.left_margin.clamp(0, 40);
@@ -221,6 +237,7 @@ impl NowPlayingConfig {
         self.panel_art_size = self.panel_art_size.clamp(12, 48);
         self.icon_spacing = self.icon_spacing.min(40);
         self.idle_clear_minutes = self.idle_clear_minutes.min(60);
+        self.lyrics_offset_ms = self.lyrics_offset_ms.clamp(-3000, 3000);
         self
     }
 }
@@ -250,6 +267,8 @@ impl Default for NowPlayingConfig {
             hidden_players: Vec::new(),
             custom_format: DEFAULT_CUSTOM_FORMAT.to_string(),
             show_progress_line: false,
+            lyrics_mode: LyricsMode::default(),
+            lyrics_offset_ms: 0,
         }
     }
 }
