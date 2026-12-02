@@ -103,6 +103,10 @@ pub struct NowPlaying {
     width_settle_gen: u64,
     /// Current playback position in microseconds (from MPRIS).
     position_us: i64,
+    /// Last raw `Position` value reported by the active player, used to ignore
+    /// repeated stale readings (notably Firefox/Chromium reporting `0` forever)
+    /// so smooth local extrapolation never rewinds back to the start.
+    last_reported_position_us: i64,
     /// Wall-clock instant at which `position_us` was last set, used to smoothly
     /// interpolate the progress bar between the (1s) MPRIS polls.
     position_instant: std::time::Instant,
@@ -248,6 +252,7 @@ impl Default for NowPlaying {
             slider_width: NowPlayingConfig::default().widget_width,
             width_settle_gen: 0,
             position_us: 0,
+            last_reported_position_us: i64::MIN,
             position_instant: std::time::Instant::now(),
             length_us: 0,
             track_id: String::new(),
@@ -3020,6 +3025,9 @@ impl cosmic::Application for NowPlaying {
 
                 let art_changed = self.art_url != art_url;
 
+                let prev_status = self.playback_status.clone();
+                let player_changed = self.active_player_bus != active_bus;
+
                 self.playback_status = status;
                 self.active_player_bus = active_bus;
                 self.can_go_next = new_can_next;
@@ -3121,16 +3129,53 @@ impl cosmic::Application for NowPlaying {
 
                 self.track_id = new_track_id;
                 // Don't clobber the slider while the user is dragging.
-                // Use the exact half-RTT instant when Position was read from D-Bus!
+                // Guard against browsers (Firefox/Chromium) that repeatedly report a
+                // stale `Position` (often `0` forever): only re-anchor when the track
+                // or player changed, or when the player publishes a genuinely new value.
                 if !self.seeking {
                     let prev_eff = self.effective_position_us();
-                    self.position_us = new_position_us;
-                    self.position_instant = new_position_captured_at;
-                    let new_eff = self.effective_position_us();
-                    // If the player jumped or drifted noticeably, re-arm the exact lyric deadline immediately.
-                    if (new_eff - prev_eff).abs() > 35_000.0 {
+                    let track_or_player_changed = changed || player_changed;
+                    let reported_changed = new_position_us != self.last_reported_position_us;
+
+                    if track_or_player_changed {
+                        self.last_reported_position_us = new_position_us;
+                        self.position_us = new_position_us;
+                        self.position_instant = new_position_captured_at;
                         self.lyric_wake_seq = self.lyric_wake_seq.wrapping_add(1);
+                    } else if self.playback_status != "Playing" {
+                        // Freeze extrapolated position on pause so resuming a stale-Position
+                        // browser continues from where you paused instead of jumping to 0.
+                        if prev_status == "Playing" {
+                            self.position_us = if reported_changed {
+                                new_position_us
+                            } else {
+                                prev_eff.round() as i64
+                            };
+                        } else if reported_changed {
+                            self.position_us = new_position_us;
+                        }
+                        self.last_reported_position_us = new_position_us;
+                        self.position_instant = new_position_captured_at;
+                    } else if prev_status != "Playing" {
+                        // Resuming playback: re-anchor wall clock (keeping frozen position
+                        // if the player still reports the same stale value).
+                        if reported_changed {
+                            self.position_us = new_position_us;
+                            self.last_reported_position_us = new_position_us;
+                        }
+                        self.position_instant = new_position_captured_at;
+                        self.lyric_wake_seq = self.lyric_wake_seq.wrapping_add(1);
+                    } else if reported_changed {
+                        // Playing continuously and player reported a fresh position!
+                        self.last_reported_position_us = new_position_us;
+                        self.position_us = new_position_us;
+                        self.position_instant = new_position_captured_at;
+                        let new_eff = self.effective_position_us();
+                        if (new_eff - prev_eff).abs() > 35_000.0 {
+                            self.lyric_wake_seq = self.lyric_wake_seq.wrapping_add(1);
+                        }
                     }
+                    // Otherwise: Playing continuously with identical stale Position -> keep extrapolating!
                 }
 
                 if changed {
