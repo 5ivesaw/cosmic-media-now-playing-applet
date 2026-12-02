@@ -200,9 +200,10 @@ pub struct NowPlaying {
     lyrics_gen: u64,
     /// Track identity already queried via online fallback, preventing repeat fetches.
     lyrics_fallback_key: Option<String>,
-    /// Monotonic counter bumped on each exact-deadline lyric wake-up so the
-    /// scheduler re-arms for the very next word/phrase boundary.
-    lyric_wake_seq: u64,
+    /// Exact wall-clock instant of the next lyric word/phrase transition,
+    /// computed only when playback/lyric state changes so marquee ticks never
+    /// cancel or restart the timer.
+    lyric_wake_target: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,7 +289,7 @@ impl Default for NowPlaying {
             lyrics_rev: 0,
             lyrics_gen: 0,
             lyrics_fallback_key: None,
-            lyric_wake_seq: 0,
+            lyric_wake_target: None,
         }
     }
 }
@@ -821,17 +822,33 @@ impl NowPlaying {
         self.needs_scroll() && self.config.scroll_speed > 0 && !self.panel_hovered
     }
 
-    /// Exact wait time (in ms) until the next word/phrase/line boundary, scaled by
-    /// playback rate, so the lyric scheduler wakes up on the exact beat with ~0% CPU.
-    fn next_lyric_wait_ms(&self) -> Option<u64> {
-        let track = self.lyrics.as_ref()?;
-        let raw_delta = track.next_transition_ms(
+    /// Recompute the exact wall-clock instant for the next lyric word/phrase
+    /// boundary. Called only when lyric/playback state changes (never from
+    /// `subscription()`), keeping the tokio `sleep_until` task completely stable.
+    fn arm_lyric_wake(&mut self) {
+        if self.config.lyrics_mode == LyricsMode::Off
+            || self.playback_status != "Playing"
+            || self.is_stopped()
+            || !self.has_player
+        {
+            self.lyric_wake_target = None;
+            return;
+        }
+        let Some(track) = self.lyrics.as_ref() else {
+            self.lyric_wake_target = None;
+            return;
+        };
+        let Some(raw_delta) = track.next_transition_ms(
             self.effective_position_ms(),
             i64::from(self.config.lyrics_offset_ms),
-        )?;
+        ) else {
+            self.lyric_wake_target = None;
+            return;
+        };
         let rate = self.rate.max(0.25);
-        let wall_ms = (raw_delta as f64 / rate).ceil() as i64;
-        Some(wall_ms.clamp(8, 900) as u64)
+        let wall_ms = ((raw_delta as f64 / rate).ceil() as i64).clamp(12, 1_500) as u64;
+        self.lyric_wake_target =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(wall_ms));
     }
 
     /// Current playback position in milliseconds, using smooth local interpolation.
@@ -2270,13 +2287,15 @@ fn progress_timer_stream(_data: &u8) -> impl cosmic::iced::futures::Stream<Item 
     })
 }
 
-/// Helper: exact-deadline wake-up for synced lyrics. Sleeps once for the exact
-/// number of milliseconds until the next word/phrase boundary and emits
-/// `LyricWake`, achieving sub-2ms timing precision with ~0% idle CPU.
-fn lyric_deadline_stream(key: &(u64, u64)) -> impl cosmic::iced::futures::Stream<Item = Message> {
-    let wait_ms = key.1;
+/// Helper: exact-deadline wake-up for synced lyrics. Sleeps directly until the
+/// target `Instant` of the next word/phrase boundary and emits `LyricWake`,
+/// achieving sub-2ms timing precision with ~0% idle CPU.
+fn lyric_deadline_stream(
+    deadline: &std::time::Instant,
+) -> impl cosmic::iced::futures::Stream<Item = Message> {
+    let target = *deadline;
     cosmic::iced::stream::channel(1, async move |mut channel: cosmic::iced::futures::channel::mpsc::Sender<Message>| {
-        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        tokio::time::sleep_until(tokio::time::Instant::from_std(target)).await;
         _ = channel.send(Message::LyricWake).await;
         std::future::pending::<()>().await;
     })
@@ -2782,15 +2801,11 @@ impl cosmic::Application for NowPlaying {
                 .map(|update| Message::ConfigChanged(update.config)),
         ];
 
-        // 2a. Exact-deadline synced lyrics wake-up — sleeps directly until the
-        // millisecond of the next word/phrase boundary (zero polling jitter,
-        // ~0% CPU between words).
+        // 2a. Exact-deadline synced lyrics wake-up — keyed on a stable target
+        // Instant so marquee frames never cancel or restart the sleep task.
         if lyrics_active && !self.show_panel_controls() {
-            if let Some(wait_ms) = self.next_lyric_wait_ms() {
-                subs.push(Subscription::run_with(
-                    (self.lyric_wake_seq, wait_ms),
-                    lyric_deadline_stream,
-                ));
+            if let Some(deadline) = self.lyric_wake_target {
+                subs.push(Subscription::run_with(deadline, lyric_deadline_stream));
             }
         }
 
@@ -3025,6 +3040,9 @@ impl cosmic::Application for NowPlaying {
 
                 let art_changed = self.art_url != art_url;
 
+                // Capture the extrapolated position BEFORE overwriting `self.playback_status`
+                // so a pause/buffer transition freezes the true elapsed time instead of `0`.
+                let prev_eff = self.effective_position_us();
                 let prev_status = self.playback_status.clone();
                 let player_changed = self.active_player_bus != active_bus;
 
@@ -3133,7 +3151,6 @@ impl cosmic::Application for NowPlaying {
                 // stale `Position` (often `0` forever): only re-anchor when the track
                 // or player changed, or when the player publishes a genuinely new value.
                 if !self.seeking {
-                    let prev_eff = self.effective_position_us();
                     let track_or_player_changed = changed || player_changed;
                     let reported_changed = new_position_us != self.last_reported_position_us;
 
@@ -3141,7 +3158,7 @@ impl cosmic::Application for NowPlaying {
                         self.last_reported_position_us = new_position_us;
                         self.position_us = new_position_us;
                         self.position_instant = new_position_captured_at;
-                        self.lyric_wake_seq = self.lyric_wake_seq.wrapping_add(1);
+                        self.arm_lyric_wake();
                     } else if self.playback_status != "Playing" {
                         // Freeze extrapolated position on pause so resuming a stale-Position
                         // browser continues from where you paused instead of jumping to 0.
@@ -3156,6 +3173,7 @@ impl cosmic::Application for NowPlaying {
                         }
                         self.last_reported_position_us = new_position_us;
                         self.position_instant = new_position_captured_at;
+                        self.lyric_wake_target = None;
                     } else if prev_status != "Playing" {
                         // Resuming playback: re-anchor wall clock (keeping frozen position
                         // if the player still reports the same stale value).
@@ -3164,16 +3182,18 @@ impl cosmic::Application for NowPlaying {
                             self.last_reported_position_us = new_position_us;
                         }
                         self.position_instant = new_position_captured_at;
-                        self.lyric_wake_seq = self.lyric_wake_seq.wrapping_add(1);
+                        self.arm_lyric_wake();
                     } else if reported_changed {
                         // Playing continuously and player reported a fresh position!
                         self.last_reported_position_us = new_position_us;
                         self.position_us = new_position_us;
                         self.position_instant = new_position_captured_at;
                         let new_eff = self.effective_position_us();
-                        if (new_eff - prev_eff).abs() > 35_000.0 {
-                            self.lyric_wake_seq = self.lyric_wake_seq.wrapping_add(1);
+                        if (new_eff - prev_eff).abs() > 35_000.0 || self.lyric_wake_target.is_none() {
+                            self.arm_lyric_wake();
                         }
+                    } else if self.lyric_wake_target.is_none() {
+                        self.arm_lyric_wake();
                     }
                     // Otherwise: Playing continuously with identical stale Position -> keep extrapolating!
                 }
@@ -3392,6 +3412,7 @@ impl cosmic::Application for NowPlaying {
                 if Some(window) == self.core.main_window_id() && self.panel_hovered {
                     crate::debug_log!(crate::debug::UI, "panel hover → off");
                     self.panel_hovered = false;
+                    self.arm_lyric_wake();
                 }
             }
             Message::SwitchPopupView(state) => {
@@ -3715,11 +3736,11 @@ impl cosmic::Application for NowPlaying {
             Message::LyricsLoaded(gen, track) => {
                 if gen == self.lyrics_gen {
                     self.lyrics = track;
-                    self.lyric_wake_seq = self.lyric_wake_seq.wrapping_add(1);
+                    self.arm_lyric_wake();
                 }
             }
             Message::LyricWake => {
-                self.lyric_wake_seq = self.lyric_wake_seq.wrapping_add(1);
+                self.arm_lyric_wake();
             }
             Message::CycleSleepTimer => {
                 let next_mins = match self.sleep_timer.map(|(_, m)| m) {
@@ -3737,7 +3758,7 @@ impl cosmic::Application for NowPlaying {
             }
             Message::SetLyricsMode(mode) => {
                 self.config.lyrics_mode = mode;
-                self.lyric_wake_seq = self.lyric_wake_seq.wrapping_add(1);
+                self.arm_lyric_wake();
                 self.save_config();
                 if mode != LyricsMode::Off && self.lyrics.is_none() {
                     self.lyrics_fallback_key = None;
@@ -3750,11 +3771,11 @@ impl cosmic::Application for NowPlaying {
             }
             Message::SetLyricsOffset(ms) => {
                 self.config.lyrics_offset_ms = (ms.round() as i32).clamp(-3000, 3000);
-                self.lyric_wake_seq = self.lyric_wake_seq.wrapping_add(1);
+                self.arm_lyric_wake();
                 self.save_config();
             }
             Message::NudgeLyricsOffset(delta_ms) => {
-                self.lyric_wake_seq = self.lyric_wake_seq.wrapping_add(1);
+                self.arm_lyric_wake();
                 let is_sawstream = self
                     .active_player_bus
                     .as_deref()
@@ -3763,10 +3784,12 @@ impl cosmic::Application for NowPlaying {
                     if let Some(lyr) = self.lyrics.as_mut() {
                         lyr.offset_ms = (lyr.offset_ms + delta_ms).clamp(-30_000, 30_000);
                     }
+                    self.arm_lyric_wake();
                     return self.command_active(mpris::MprisCommand::AdjustLyricsOffset(delta_ms));
                 }
                 self.config.lyrics_offset_ms =
                     (self.config.lyrics_offset_ms + delta_ms as i32).clamp(-3000, 3000);
+                self.arm_lyric_wake();
                 self.save_config();
             }
         }
